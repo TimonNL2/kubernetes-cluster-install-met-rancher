@@ -252,58 +252,216 @@ Controleer de installatie:
 helm version
 ```
 
-### Stap 2: Voeg de Rancher Helm Repository toe
+### Stap 2: Installeer cert-manager (VEREIST - voor Rancher)
+
+Cert-manager moet **ALTIJD** vóór Rancher geïnstalleerd worden om certificaatproblemen te voorkomen.
+
+#### Stap 2.1: Installeer cert-manager CRDs
+
+```bash
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.13.0/cert-manager.crds.yaml
+```
+
+#### Stap 2.2: Voeg Jetstack Helm Repository toe
+
+```bash
+helm repo add jetstack https://charts.jetstack.io
+helm repo update
+```
+
+#### Stap 2.3: Installeer cert-manager via Helm
+
+```bash
+helm install cert-manager jetstack/cert-manager \
+  --namespace cert-manager \
+  --create-namespace \
+  --version v1.13.0
+```
+
+**Let op:** De `--set crds.enabled=true` is niet nodig omdat we de CRDs al handmatig hebben geïnstalleerd in stap 2.1.
+
+#### Stap 2.4: Verifieer dat cert-manager volledig draait
+
+Wacht tot alle cert-manager pods de status "Running" hebben:
+
+```bash
+kubectl get pods -n cert-manager
+```
+
+Je moet 3 pods zien:
+- cert-manager
+- cert-manager-cainjector
+- cert-manager-webhook
+
+Wacht tot alle pods READY zijn (dit kan 1-2 minuten duren):
+
+```bash
+kubectl wait --for=condition=ready pod -l app.kubernetes.io/instance=cert-manager -n cert-manager --timeout=300s
+```
+
+Controleer of cert-manager correct werkt:
+
+```bash
+kubectl get certificate -A
+kubectl get issuer -A
+```
+
+### Stap 3: Voeg de Rancher Helm Repository toe
 
 ```bash
 helm repo add rancher-latest https://releases.rancher.com/server-charts/latest
 helm repo update
 ```
 
-### Stap 3: Maak de namespace voor Rancher aan
+### Stap 4: Maak de namespace voor Rancher aan
 
 ```bash
 kubectl create namespace cattle-system
 ```
 
-### Stap 4: Installeer Rancher
+### Stap 5: Installeer Rancher met NodePort
+
+Installeer Rancher **met expliciet NodePort type** om direct toegang te hebben zonder Ingress of LoadBalancer:
 
 ```bash
 helm install rancher rancher-latest/rancher \
   --namespace cattle-system \
+  --set hostname=rancher.local \
   --set replicas=1 \
   --set ingress.enabled=false \
+  --set tls=external \
+  --set service.type=NodePort \
   --set bootstrapPassword=admin
 ```
 
-### Stap 5: Controleer Rancher Service
+**Belangrijke parameters:**
+- `hostname=rancher.local`: Een dummy hostname (niet kritisch zonder Ingress)
+- `ingress.enabled=false`: Geen Ingress gebruiken
+- `tls=external`: Rancher genereert zelf een self-signed certificaat
+- `service.type=NodePort`: Service direct toegankelijk via Node IP + NodePort
+- `bootstrapPassword=admin`: Eerste login wachtwoord (wijzig na login!)
+
+### Stap 6: Wacht tot Rancher volledig draait
+
+Controleer of de Rancher pods draaien:
 
 ```bash
-kubectl get svc -n cattle-system
+kubectl get pods -n cattle-system
 ```
 
-### Stap 6: Installeer cert-manager
-
-**Opmerking:** Vervang `<VERSION>` hieronder met de gewenste versie (bijv. `v1.13.0`). Controleer de [releases pagina](https://github.com/cert-manager/cert-manager/releases) voor de nieuwste versie.
+Wacht tot alle Rancher pods de status "Running" hebben:
 
 ```bash
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/<VERSION>/cert-manager.crds.yaml
-
-helm repo add jetstack https://charts.jetstack.io
-helm repo update
-
-helm install cert-manager jetstack/cert-manager \
-  --namespace cert-manager \
-  --create-namespace \
-  --set crds.enabled=true
+kubectl wait --for=condition=ready pod -l app=rancher -n cattle-system --timeout=600s
 ```
 
-### Stap 7: Converteer Rancher Service naar NodePort
+### Stap 7: Controleer Rancher Service en verkrijg NodePort
+
+Bekijk de Rancher service om het NodePort nummer te vinden:
 
 ```bash
-kubectl patch svc rancher -n cattle-system -p '{"spec": {"type": "NodePort"}}'
-kubectl get svc -n cattle-system
+kubectl get svc rancher -n cattle-system
 ```
+
+Verkrijg het exacte NodePort nummer voor HTTPS toegang:
+
+```bash
+kubectl get svc rancher -n cattle-system -o jsonpath='{.spec.ports[?(@.port==443)].nodePort}'
+```
+
+Dit commando geeft een nummer tussen 30000-32767, bijvoorbeeld: `32443`
 
 ### Stap 8: Open Rancher in de Browser
 
-Ga in de browser naar: `https://<Primary-master-IP>:<NodePort>`
+1. **Bepaal het IP-adres van je primary master node:**
+   ```bash
+   hostname -I | awk '{print $1}'
+   ```
+
+2. **Open Rancher in je browser:**
+   
+   Ga naar: `https://<Primary-Master-IP>:<NodePort>`
+   
+   **Voorbeeld:** Als je primary master IP `192.168.1.100` is en het NodePort `32443`:
+   ```
+   https://192.168.1.100:32443
+   ```
+
+3. **Accepteer de self-signed certificate waarschuwing** in je browser
+   - Chrome/Edge: Klik op "Advanced" en dan "Proceed to ... (unsafe)"
+   - Firefox: Klik op "Advanced" en dan "Accept the Risk and Continue"
+
+4. **Login met:**
+   - Bootstrap wachtwoord: `admin` (zoals ingesteld in stap 5)
+   - Je wordt gevraagd een nieuw wachtwoord in te stellen
+
+## Troubleshooting / Debug Commando's
+
+Als Rancher niet bereikbaar is, gebruik dan de volgende commando's om te debuggen:
+
+### Controleer Rancher Pods Status
+
+```bash
+kubectl get pods -n cattle-system
+kubectl describe pod -l app=rancher -n cattle-system
+```
+
+### Controleer Rancher Logs
+
+```bash
+kubectl logs -n cattle-system -l app=rancher --tail=100
+```
+
+### Controleer Rancher Service
+
+```bash
+kubectl get svc rancher -n cattle-system
+kubectl describe svc rancher -n cattle-system
+```
+
+### Controleer cert-manager Status
+
+```bash
+kubectl get pods -n cert-manager
+kubectl get certificate -A
+kubectl get certificaterequest -A
+```
+
+### Controleer cert-manager Logs (bij certificaatproblemen)
+
+```bash
+kubectl logs -n cert-manager -l app=cert-manager --tail=100
+kubectl logs -n cert-manager -l app=webhook --tail=100
+```
+
+### Test NodePort Connectiviteit
+
+Vanaf de master node zelf:
+
+```bash
+# Verkrijg het NodePort
+NODEPORT=$(kubectl get svc rancher -n cattle-system -o jsonpath='{.spec.ports[?(@.port==443)].nodePort}')
+echo "NodePort: $NODEPORT"
+
+# Test connectiviteit
+curl -k https://localhost:$NODEPORT
+```
+
+### Controleer Firewall (indien connectiviteit problemen)
+
+Als je Rancher niet kunt bereiken vanaf je werkstation, controleer dan de firewall:
+
+```bash
+# Ubuntu/Debian - Check firewall status
+sudo ufw status
+
+# Open NodePort indien nodig (vervang 32443 met jouw actuele NodePort)
+sudo ufw allow 32443/tcp
+```
+
+### Volledig overzicht van alle Rancher resources
+
+```bash
+kubectl get all -n cattle-system
+kubectl get all -n cert-manager
+```
